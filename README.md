@@ -186,9 +186,10 @@ If you happen to have Rust installed, make sure it's up-to-date since pre-commit
 
 Run `tagref lsp` to start a [Language Server Protocol](https://microsoft.github.io/language-server-protocol/) server on standard input/output. The server uses the workspace root as the project root, loads `tagref.yml` from there (and reloads it, including the sigil settings, when the file changes), and provides:
 
-- Diagnostics for everything `tagref check` reports: dangling references, duplicate tags, singleton groups, tag/group label collisions, and invalid file/directory references.
+- Diagnostics for everything `tagref check` reports: dangling references, duplicate tags, singleton groups, tag/group label collisions, and invalid file/directory references. Unreferenced tags and groups get a warning, like `list-unused`.
 - Go to definition and references for `ref` directives (and file/directory references).
-- Completion of tag/group labels inside reference directives, and of paths inside file/directory references.
+- Completion of tag/group labels inside reference directives, and of paths inside file/directory references. Label completions document where the tag or group is defined, as `<file>:<line>` (a markdown list of all locations for groups).
+- Inlay hints on references showing where the target tag or group is defined, as `<file>:<line>`.
 - Rename of a tag or group label across all of its references.
 - Document and workspace symbols for tags and groups.
 - Code lenses on tags and groups showing how many references point to them.

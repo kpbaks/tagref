@@ -177,6 +177,27 @@ pub fn compute_diagnostics(state: &State, index: &Index) -> HashMap<Uri, Vec<Dia
             });
         }
     }
+
+    // Tags and groups with no references get a warning, mirroring `list-unused`.
+    for (map, kind) in [(&index.tags, "Tag"), (&index.groups, "Group")] {
+        for (label, directives) in map {
+            if index.refs.iter().any(|r| r.directive.label == *label) {
+                continue;
+            }
+            for directive in directives {
+                let Some(Location { uri, range }) = location_of(state, directive) else {
+                    continue;
+                };
+                result.entry(uri).or_default().push(Diagnostic {
+                    range,
+                    severity: Some(DiagnosticSeverity::WARNING),
+                    source: Some("tagref".to_owned()),
+                    message: format!("{kind} `{label}` is not referenced"),
+                    ..Default::default()
+                });
+            }
+        }
+    }
     result
 }
 

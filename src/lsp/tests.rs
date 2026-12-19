@@ -6,8 +6,9 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use tokio::sync::mpsc;
 use tower::{Service, ServiceExt};
-use tower_lsp_server::{ClientSocket, LspService, jsonrpc::Request, ls_types::Uri};
+use tower_lsp_server::{LspService, jsonrpc::Request, ls_types::Uri};
 
 // Builds fixture text while keeping Tagref's own scanner from seeing real directives in this
 // file: write `?` before a sigil (e.g. `[?tag:foo]`) and it is stripped here.
@@ -61,11 +62,18 @@ async fn notify(service: &mut LspService<Backend>, method: &'static str, params:
     assert!(response.is_none());
 }
 
-// Starts a server over a temporary project and completes the initialize handshake. The
-// `client/registerCapability` request the server spawns is left unanswered; the message readers
-// below skip over it.
-async fn start(root: &Path) -> (LspService<Backend>, ClientSocket) {
+// Starts a server over a temporary project and completes the initialize handshake. Server-to-
+// client messages (including the `client/registerCapability` request the server spawns, which we
+// leave unanswered) are drained into a channel by a background task, so publishing never blocks.
+async fn start(root: &Path) -> (LspService<Backend>, mpsc::UnboundedReceiver<Request>) {
     let (mut service, socket) = LspService::new(Backend::new);
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut socket = socket;
+        while let Some(message) = socket.next().await {
+            let _ = tx.send(message);
+        }
+    });
     let uri = Uri::from_file_path(root).unwrap();
     let result = call(
         &mut service,
@@ -83,17 +91,20 @@ async fn start(root: &Path) -> (LspService<Backend>, ClientSocket) {
 
     notify(&mut service, "initialized", json!({})).await;
 
-    (service, socket)
+    (service, rx)
 }
 
 // Reads server-to-client messages until one with the given method arrives.
-async fn next_server_message(socket: &mut ClientSocket, method: &'static str) -> Request {
+async fn next_server_message(
+    rx: &mut mpsc::UnboundedReceiver<Request>,
+    method: &'static str,
+) -> Request {
     let mut attempts = 0_u32;
     loop {
-        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+        let message = tokio::time::timeout(Duration::from_secs(10), rx.recv())
             .await
             .expect("timed out waiting for a server message")
-            .expect("server socket closed");
+            .expect("server message channel closed");
         if message.method() == method {
             return message;
         }
@@ -115,27 +126,46 @@ async fn diagnostics_for_dangling_reference() {
         "diagnostics",
         &[(
             "main.rs",
-            &fixture("// [?tag:alpha]\nfn main() {} // [?ref:alpha] [?ref:missing]\n"),
+            &fixture(
+                "// [?tag:alpha]\n// [?tag:unused]\nfn main() {} // [?ref:alpha] [?ref:missing]\n",
+            ),
         )],
     );
-    let (_service, mut socket) = start(&root).await;
+    let (_service, mut rx) = start(&root).await;
 
-    let message = next_server_message(&mut socket, "textDocument/publishDiagnostics").await;
+    let message = next_server_message(&mut rx, "textDocument/publishDiagnostics").await;
     let params = message.params().cloned().unwrap();
     let uri = Uri::from_file_path(root.join("main.rs")).unwrap();
     assert_eq!(params["uri"], json!(uri.as_str()));
     let diagnostics = params["diagnostics"].as_array().unwrap();
-    assert_eq!(diagnostics.len(), 1);
-    assert_eq!(diagnostics[0]["source"], json!("tagref"));
-    assert_eq!(diagnostics[0]["severity"], json!(1_i32));
+    assert_eq!(diagnostics.len(), 2);
+    for diagnostic in diagnostics {
+        assert_eq!(diagnostic["source"], json!("tagref"));
+    }
+    let dangling = diagnostics
+        .iter()
+        .find(|d| d["severity"] == json!(1_i32))
+        .unwrap();
     assert!(
-        diagnostics[0]["message"]
+        dangling["message"]
             .as_str()
             .unwrap()
             .contains("No tag or group found for `missing`")
     );
     // The diagnostic is placed on the label of `ref:missing`.
-    assert_eq!(diagnostics[0]["range"]["start"]["line"], json!(1_i32));
+    assert_eq!(dangling["range"]["start"]["line"], json!(2_i32));
+    // The unreferenced tag gets a warning on its own line.
+    let unused = diagnostics
+        .iter()
+        .find(|d| d["severity"] == json!(2_i32))
+        .unwrap();
+    assert!(
+        unused["message"]
+            .as_str()
+            .unwrap()
+            .contains("Tag `unused` is not referenced")
+    );
+    assert_eq!(unused["range"]["start"]["line"], json!(1_i32));
 
     fs::remove_dir_all(&root).unwrap();
 }
@@ -150,8 +180,8 @@ async fn definition_references_and_rename() {
             ("other.rs", &fixture("// [?ref:alpha]\n")),
         ],
     );
-    let (mut service, mut socket) = start(&root).await;
-    let _ = &mut socket; // No diagnostics are expected in this project.
+    let (mut service, mut rx) = start(&root).await;
+    let _ = &mut rx; // No diagnostics are expected in this project.
 
     let main_uri = Uri::from_file_path(root.join("main.rs")).unwrap();
     let position = position_of(main_rs.lines().nth(1).unwrap(), "[ref:alpha", 1);
@@ -230,14 +260,20 @@ async fn definition_references_and_rename() {
 
 #[tokio::test]
 async fn completion_offers_labels_and_paths() {
-    let main_rs = fixture("// [?tag:alpha]\n// [?ref:al]\n// [?file:ma]\n");
-    let root = temp_project("completion", &[("main.rs", &main_rs)]);
-    let (mut service, mut socket) = start(&root).await;
-    let _ = &mut socket;
+    let main_rs =
+        fixture("// [?tag:alpha]\n// [?ref:al]\n// [?file:ma]\n// [?ref:sy]\n// [?group:sync]\n");
+    let other_rs = fixture("// [?group:sync]\n");
+    let root = temp_project(
+        "completion",
+        &[("main.rs", &main_rs), ("other.rs", &other_rs)],
+    );
+    let (mut service, mut rx) = start(&root).await;
+    let _ = &mut rx;
 
     let main_uri = Uri::from_file_path(root.join("main.rs")).unwrap();
 
-    // Inside `[ref:al`, the completion offers the `alpha` tag.
+    // Inside `[ref:al`, the completion offers the `alpha` tag, documented with where it is
+    // defined as `<file>:<line>`.
     let result = call(
         &mut service,
         2,
@@ -248,13 +284,46 @@ async fn completion_offers_labels_and_paths() {
         }),
     )
     .await;
-    let labels = result
-        .as_array()
-        .unwrap()
+    let items = result.as_array().unwrap();
+    let labels = items
         .iter()
         .map(|item| item["label"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
     assert!(labels.contains(&"alpha".to_owned()));
+    let alpha = items
+        .iter()
+        .find(|item| item["label"] == json!("alpha"))
+        .unwrap();
+    assert_eq!(alpha["detail"], json!("tag"));
+    assert_eq!(alpha["documentation"]["kind"], json!("markdown"));
+    assert!(
+        alpha["documentation"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("main.rs:1")
+    );
+
+    // The `sync` group item documents all of its locations as a markdown list.
+    let result = call(
+        &mut service,
+        4,
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": main_uri.as_str() },
+            "position": position_of(main_rs.lines().nth(3).unwrap(), "[ref:sy", 3),
+        }),
+    )
+    .await;
+    let sync = result
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["label"] == json!("sync"))
+        .unwrap();
+    assert_eq!(sync["detail"], json!("group"));
+    let doc = sync["documentation"]["value"].as_str().unwrap();
+    assert!(doc.contains("- `main.rs:5`"));
+    assert!(doc.contains("- `other.rs:1`"));
 
     // Inside `[file:ma`, the completion offers `main.rs`.
     let result = call(
@@ -282,8 +351,8 @@ async fn completion_offers_labels_and_paths() {
 async fn symbols_and_code_lens() {
     let main_rs = fixture("// [?tag:alpha]\n// [?ref:alpha]\n");
     let root = temp_project("symbols", &[("main.rs", &main_rs)]);
-    let (mut service, mut socket) = start(&root).await;
-    let _ = &mut socket; // No diagnostics are expected in this project.
+    let (mut service, mut rx) = start(&root).await;
+    let _ = &mut rx; // No diagnostics are expected in this project.
 
     let main_uri = Uri::from_file_path(root.join("main.rs")).unwrap();
 
@@ -322,16 +391,62 @@ async fn symbols_and_code_lens() {
 }
 
 #[tokio::test]
+async fn inlay_hints_show_definition_locations() {
+    let main_rs = fixture("// [?tag:alpha]\nfn main() {} // [?ref:alpha]\n// [?file:other.rs]\n");
+    let root = temp_project(
+        "inlay",
+        &[("main.rs", &main_rs), ("other.rs", "// hello\n")],
+    );
+    let (mut service, mut rx) = start(&root).await;
+    let _ = &mut rx;
+
+    let main_uri = Uri::from_file_path(root.join("main.rs")).unwrap();
+    let result = call(
+        &mut service,
+        2,
+        "textDocument/inlayHint",
+        json!({
+            "textDocument": { "uri": main_uri.as_str() },
+            "range": {
+                "start": { "line": 0_i32, "character": 0_i32 },
+                "end": { "line": 10_i32, "character": 0_i32 },
+            },
+        }),
+    )
+    .await;
+    let hints = result.as_array().unwrap();
+    assert_eq!(hints.len(), 2);
+
+    // The `ref:alpha` hint points at the tag definition.
+    let ref_hint = hints
+        .iter()
+        .find(|h| h["position"]["line"] == json!(1_i32))
+        .unwrap();
+    assert_eq!(ref_hint["label"], json!("main.rs:1"));
+    // The hint has left padding to visually separate it from the reference label.
+    assert_eq!(ref_hint["paddingLeft"], json!(true));
+
+    // The `file:other.rs` hint shows the resolved path.
+    let file_hint = hints
+        .iter()
+        .find(|h| h["position"]["line"] == json!(2_i32))
+        .unwrap();
+    assert_eq!(file_hint["label"], json!("other.rs"));
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
 async fn tagref_yml_change_reloads_sigils() {
     // With the default sigils, `anchor:thing` is not a tag, so `ref:thing` dangles.
     let root = temp_project(
         "reload",
         &[("cfg.rs", &fixture("// [anchor:thing]\n// [?ref:thing]\n"))],
     );
-    let (mut service, mut socket) = start(&root).await;
+    let (mut service, mut rx) = start(&root).await;
 
     // The initial diagnostics flag the dangling reference.
-    let message = next_server_message(&mut socket, "textDocument/publishDiagnostics").await;
+    let message = next_server_message(&mut rx, "textDocument/publishDiagnostics").await;
     let params = message.params().cloned().unwrap();
     let cfg_uri = Uri::from_file_path(root.join("cfg.rs")).unwrap();
     assert_eq!(params["uri"], json!(cfg_uri.as_str()));
@@ -350,7 +465,7 @@ async fn tagref_yml_change_reloads_sigils() {
     // After the debounce, the dangling-reference diagnostic is cleared because `anchor:thing`
     // is now recognized as a tag.
     tokio::time::sleep(Duration::from_millis(600)).await;
-    let message = next_server_message(&mut socket, "textDocument/publishDiagnostics").await;
+    let message = next_server_message(&mut rx, "textDocument/publishDiagnostics").await;
     let params = message.params().cloned().unwrap();
     assert_eq!(params["uri"], json!(cfg_uri.as_str()));
     assert!(params["diagnostics"].as_array().is_some_and(Vec::is_empty));

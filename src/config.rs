@@ -23,6 +23,9 @@ const DEFAULT_FILE_SIGIL: &str = "file";
 // The default sigil for directory references
 const DEFAULT_DIR_SIGIL: &str = "dir";
 
+// [tag:foos]
+// [ref:baz]
+
 // [ref:file_name]
 // [ref:file_name]
 // [ref:Qux]

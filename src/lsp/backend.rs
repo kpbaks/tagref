@@ -1,5 +1,5 @@
 use crate::{
-    directive::{Type, parse_spanned},
+    directive::{SpannedDirective, Type, parse_spanned},
     lsp::{
         scan,
         state::State,
@@ -21,9 +21,10 @@ use tower_lsp_server::{
         CodeLens, CodeLensOptions, CodeLensParams, Command, CompletionItem, CompletionItemKind,
         CompletionOptions, CompletionParams, CompletionResponse, DidChangeTextDocumentParams,
         DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-        DidSaveTextDocumentParams, DocumentSymbolParams, DocumentSymbolResponse, FileEvent,
-        GotoDefinitionParams, GotoDefinitionResponse, InitializeParams, InitializeResult,
-        InitializedParams, Location, MessageType, OneOf, Position, PrepareRenameResponse, Range,
+        DidSaveTextDocumentParams, DocumentSymbolParams, DocumentSymbolResponse, Documentation,
+        FileEvent, GotoDefinitionParams, GotoDefinitionResponse, InitializeParams,
+        InitializeResult, InitializedParams, InlayHint, InlayHintLabel, InlayHintParams, Location,
+        MarkupContent, MarkupKind, MessageType, OneOf, Position, PrepareRenameResponse, Range,
         ReferenceParams, Registration, RenameOptions, RenameParams, ServerCapabilities, ServerInfo,
         SymbolInformation, SymbolKind, TextDocumentPositionParams, TextDocumentSyncCapability,
         TextDocumentSyncKind, TextEdit, Uri, WorkDoneProgressOptions, WorkspaceEdit,
@@ -138,6 +139,7 @@ impl LanguageServer for Backend {
                 code_lens_provider: Some(CodeLensOptions {
                     resolve_provider: Some(false),
                 }),
+                inlay_hint_provider: Some(OneOf::Left(true)),
                 ..Default::default()
             },
             server_info: Some(ServerInfo {
@@ -394,17 +396,13 @@ impl LanguageServer for Backend {
             return Ok(Some(CompletionResponse::Array(
                 items
                     .into_iter()
-                    .map(|(label, kind, detail)| {
-                        let new_text = label.clone();
-                        CompletionItem {
-                            label,
-                            kind: Some(kind),
-                            detail: Some(detail),
-                            text_edit: Some(tower_lsp_server::ls_types::CompletionTextEdit::Edit(
+                    .map(|mut item| {
+                        let new_text = item.label.clone();
+                        item.text_edit =
+                            Some(tower_lsp_server::ls_types::CompletionTextEdit::Edit(
                                 TextEdit { range, new_text },
-                            )),
-                            ..Default::default()
-                        }
+                            ));
+                        item
                     })
                     .collect(),
             )));
@@ -627,6 +625,90 @@ impl LanguageServer for Backend {
         }
         Ok(Some(lenses))
     }
+
+    async fn inlay_hint(&self, params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {
+        let Some(state) = self.state() else {
+            return Ok(None);
+        };
+        let uri = params.text_document.uri;
+        let Some(path) = uri_to_path(&uri) else {
+            return Ok(None);
+        };
+        let Some(relative_path) = path.strip_prefix(&state.root).ok() else {
+            return Ok(None);
+        };
+        let Some(text) = scan::text_for(&state, relative_path) else {
+            return Ok(None);
+        };
+        let regexes = state.regexes.read().unwrap().clone(); // Safe assuming no poisoning
+        let spanned = parse_spanned(
+            &regexes.tag,
+            &regexes.group,
+            &regexes.r#ref,
+            &regexes.file,
+            &regexes.dir,
+            relative_path,
+            text.as_bytes(),
+        );
+
+        // Each reference gets a hint at the end of its label showing where the target is
+        // defined, as `<file>:<line>` (or the resolved path for file/directory references).
+        let index = state.index.read().unwrap(); // Safe assuming no poisoning
+        let mut hints = Vec::new();
+        let mut push_hint = |directive: &SpannedDirective, hint_text: Option<String>| {
+            let Some(range) = label_range(&text, directive) else {
+                return;
+            };
+            // Skip hints outside the requested visible range.
+            if range.end.line < params.range.start.line || range.start.line > params.range.end.line
+            {
+                return;
+            }
+            if let Some(hint_text) = hint_text {
+                hints.push(InlayHint {
+                    position: range.end,
+                    label: InlayHintLabel::String(hint_text),
+                    kind: None,
+                    text_edits: None,
+                    tooltip: None,
+                    // Left padding visually separates the hint from the reference label.
+                    padding_left: Some(true),
+                    padding_right: None,
+                    data: None,
+                });
+            }
+        };
+        for r#ref in &spanned.refs {
+            let mut locations = Vec::new();
+            for map in [&index.tags, &index.groups] {
+                if let Some(declarations) = map.get(&r#ref.directive.label) {
+                    locations.extend(location_strings(&state, declarations));
+                }
+            }
+            push_hint(r#ref, Some(locations.join(", ")));
+        }
+        for file in &spanned.files {
+            // The `unwrap` is safe because the path should always have a parent.
+            let parent = file.directive.path.parent().unwrap_or(Path::new(""));
+            let target = resolve_target_path(&state.root, parent, Path::new(&file.directive.label));
+            let hint = target.strip_prefix(&state.root).map_or_else(
+                |_| target.display().to_string(),
+                |rel| rel.display().to_string(),
+            );
+            push_hint(file, Some(hint));
+        }
+        for dir in &spanned.dirs {
+            // The `unwrap` is safe because the path should always have a parent.
+            let parent = dir.directive.path.parent().unwrap_or(Path::new(""));
+            let target = resolve_target_path(&state.root, parent, Path::new(&dir.directive.label));
+            let hint = target.strip_prefix(&state.root).map_or_else(
+                |_| target.display().to_string(),
+                |rel| rel.display().to_string(),
+            );
+            push_hint(dir, Some(hint));
+        }
+        Ok(Some(hints))
+    }
 }
 
 // Builds the completion items for a directive of the given type. `partial` is the text of the
@@ -637,52 +719,39 @@ fn completion_items(
     r#type: Type,
     partial: &str,
     relative_path: &Path,
-) -> Vec<(String, CompletionItemKind, String)> {
+) -> Vec<CompletionItem> {
     let index = state.index.read().unwrap(); // Safe assuming no poisoning
     match r#type {
-        Type::Ref => index
-            .tags
-            .keys()
-            .map(|label| {
-                (
-                    label.clone(),
-                    CompletionItemKind::CONSTANT,
-                    "tag".to_owned(),
-                )
-            })
-            .chain(index.groups.keys().map(|label| {
-                (
-                    label.clone(),
-                    CompletionItemKind::MODULE,
-                    "group".to_owned(),
-                )
-            }))
-            .filter(|(label, _, _)| label.starts_with(partial))
-            .collect(),
-        Type::Tag => index
-            .tags
-            .keys()
-            .filter(|label| label.starts_with(partial))
-            .map(|label| {
-                (
-                    label.clone(),
-                    CompletionItemKind::CONSTANT,
-                    "tag".to_owned(),
-                )
-            })
-            .collect(),
-        Type::Group => index
-            .groups
-            .keys()
-            .filter(|label| label.starts_with(partial))
-            .map(|label| {
-                (
-                    label.clone(),
-                    CompletionItemKind::MODULE,
-                    "group".to_owned(),
-                )
-            })
-            .collect(),
+        Type::Ref => label_items(
+            state,
+            &index.tags,
+            CompletionItemKind::CONSTANT,
+            "tag",
+            partial,
+        )
+        .into_iter()
+        .chain(label_items(
+            state,
+            &index.groups,
+            CompletionItemKind::MODULE,
+            "group",
+            partial,
+        ))
+        .collect(),
+        Type::Tag => label_items(
+            state,
+            &index.tags,
+            CompletionItemKind::CONSTANT,
+            "tag",
+            partial,
+        ),
+        Type::Group => label_items(
+            state,
+            &index.groups,
+            CompletionItemKind::MODULE,
+            "group",
+            partial,
+        ),
         Type::File => path_items(
             &index.project_files,
             &index.project_dirs,
@@ -690,23 +759,88 @@ fn completion_items(
             relative_path,
         )
         .into_iter()
-        .map(|(label, is_dir)| {
-            (
-                label,
-                if is_dir {
-                    CompletionItemKind::FOLDER
-                } else {
-                    CompletionItemKind::FILE
-                },
-                String::new(),
-            )
+        .map(|(label, is_dir)| CompletionItem {
+            label,
+            kind: Some(if is_dir {
+                CompletionItemKind::FOLDER
+            } else {
+                CompletionItemKind::FILE
+            }),
+            ..Default::default()
         })
         .collect(),
         Type::Dir => path_items(&HashSet::new(), &index.project_dirs, partial, relative_path)
             .into_iter()
-            .map(|(label, _)| (label, CompletionItemKind::FOLDER, String::new()))
+            .map(|(label, _)| CompletionItem {
+                label,
+                kind: Some(CompletionItemKind::FOLDER),
+                ..Default::default()
+            })
             .collect(),
     }
+}
+
+// Builds completion items for the labels in `map` that start with `partial`. The documentation
+// shows where the label is defined: a single `<file>:<line>` for tags, or a markdown list of all
+// locations for groups.
+fn label_items(
+    state: &State,
+    map: &HashMap<String, Vec<SpannedDirective>>,
+    kind: CompletionItemKind,
+    detail: &'static str,
+    partial: &str,
+) -> Vec<CompletionItem> {
+    let mut items = Vec::new();
+    for (label, directives) in map {
+        if !label.starts_with(partial) {
+            continue;
+        }
+        let locations = location_strings(state, directives);
+        let documentation = if locations.is_empty() {
+            None
+        } else if detail == "group" {
+            let value = locations
+                .iter()
+                .map(|location| format!("- `{location}`"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(Documentation::MarkupContent(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value,
+            }))
+        } else {
+            Some(Documentation::MarkupContent(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: format!("`{}`", locations[0]),
+            }))
+        };
+        items.push(CompletionItem {
+            label: label.clone(),
+            kind: Some(kind),
+            detail: Some(detail.to_owned()),
+            documentation,
+            ..Default::default()
+        });
+    }
+    items
+}
+
+// Formats the locations of the given directives as `<file>:<line>` strings relative to the project
+// root, with 1-based line numbers.
+fn location_strings(state: &State, directives: &[SpannedDirective]) -> Vec<String> {
+    directives
+        .iter()
+        .filter_map(|directive| {
+            let location = scan::location_of(state, directive)?;
+            let path = uri_to_path(&location.uri)?;
+            let relative = path.strip_prefix(&state.root).ok()?;
+            Some(format!(
+                "{}:{}",
+                relative.display(),
+                location.range.start.line + 1
+            ))
+        })
+        .collect()
 }
 
 // Computes path completion candidates for a partial path. Each candidate is the next path
