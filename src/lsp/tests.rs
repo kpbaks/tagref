@@ -391,6 +391,61 @@ async fn symbols_and_code_lens() {
 }
 
 #[tokio::test]
+async fn hover_on_tag_lists_references() {
+    let main_rs = fixture("// [?tag:alpha]\nfn main() {} // [?ref:alpha]\n// [?tag:lonely]\n");
+    let other_rs = fixture("// [?ref:alpha]\n");
+    let root = temp_project("hover", &[("main.rs", &main_rs), ("other.rs", &other_rs)]);
+    let (mut service, mut rx) = start(&root).await;
+    let _ = &mut rx;
+
+    let main_uri = Uri::from_file_path(root.join("main.rs")).unwrap();
+
+    // Hovering over `[tag:alpha]` lists both references as markdown `<file>:<line>` bullets.
+    let result = call(
+        &mut service,
+        2,
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": main_uri.as_str() },
+            "position": { "line": 0_i32, "character": 10_i32 },
+        }),
+    )
+    .await;
+    assert_eq!(result["contents"]["kind"], json!("markdown"));
+    let value = result["contents"]["value"].as_str().unwrap();
+    assert!(value.contains("- `main.rs:2`"));
+    assert!(value.contains("- `other.rs:1`"));
+
+    // Hovering over the unreferenced `[tag:lonely]` says so.
+    let result = call(
+        &mut service,
+        3,
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": main_uri.as_str() },
+            "position": { "line": 2_i32, "character": 10_i32 },
+        }),
+    )
+    .await;
+    assert_eq!(result["contents"]["value"], json!("No references."));
+
+    // Hovering over a reference (not a tag/group) returns nothing.
+    let result = call(
+        &mut service,
+        4,
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": main_uri.as_str() },
+            "position": { "line": 1_i32, "character": 20_i32 },
+        }),
+    )
+    .await;
+    assert!(result.is_null());
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
 async fn inlay_hints_show_definition_locations() {
     let main_rs = fixture("// [?tag:alpha]\nfn main() {} // [?ref:alpha]\n// [?file:other.rs]\n");
     let root = temp_project(

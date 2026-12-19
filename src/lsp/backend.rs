@@ -22,13 +22,14 @@ use tower_lsp_server::{
         CompletionOptions, CompletionParams, CompletionResponse, DidChangeTextDocumentParams,
         DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
         DidSaveTextDocumentParams, DocumentSymbolParams, DocumentSymbolResponse, Documentation,
-        FileEvent, GotoDefinitionParams, GotoDefinitionResponse, InitializeParams,
-        InitializeResult, InitializedParams, InlayHint, InlayHintLabel, InlayHintParams, Location,
-        MarkupContent, MarkupKind, MessageType, OneOf, Position, PrepareRenameResponse, Range,
-        ReferenceParams, Registration, RenameOptions, RenameParams, ServerCapabilities, ServerInfo,
-        SymbolInformation, SymbolKind, TextDocumentPositionParams, TextDocumentSyncCapability,
-        TextDocumentSyncKind, TextEdit, Uri, WorkDoneProgressOptions, WorkspaceEdit,
-        WorkspaceSymbolParams, WorkspaceSymbolResponse,
+        FileEvent, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents, HoverParams,
+        HoverProviderCapability, InitializeParams, InitializeResult, InitializedParams, InlayHint,
+        InlayHintLabel, InlayHintParams, Location, MarkupContent, MarkupKind, MessageType, OneOf,
+        Position, PrepareRenameResponse, Range, ReferenceParams, Registration, RenameOptions,
+        RenameParams, ServerCapabilities, ServerInfo, SymbolInformation, SymbolKind,
+        TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit,
+        Uri, WorkDoneProgressOptions, WorkspaceEdit, WorkspaceSymbolParams,
+        WorkspaceSymbolResponse,
     },
 };
 
@@ -140,6 +141,7 @@ impl LanguageServer for Backend {
                     resolve_provider: Some(false),
                 }),
                 inlay_hint_provider: Some(OneOf::Left(true)),
+                hover_provider: Some(HoverProviderCapability::Simple(true)),
                 ..Default::default()
             },
             server_info: Some(ServerInfo {
@@ -626,6 +628,49 @@ impl LanguageServer for Backend {
         Ok(Some(lenses))
     }
 
+    async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
+        let Some(state) = self.state() else {
+            return Ok(None);
+        };
+        let position = params.text_document_position_params;
+        let Some((spanned, range)) =
+            scan::directive_at(&state, &position.text_document.uri, position.position)
+        else {
+            return Ok(None);
+        };
+        // Hovering over a tag or group lists the references pointing to it, as a markdown list of
+        // `<file>:<line>` locations (the same format used in completion documentation).
+        if !matches!(spanned.directive.r#type, Type::Tag | Type::Group) {
+            return Ok(None);
+        }
+        let label = &spanned.directive.label;
+        let index = state.index.read().unwrap(); // Safe assuming no poisoning
+        let references = index
+            .refs
+            .iter()
+            .filter(|r| r.directive.label == *label)
+            .collect::<Vec<_>>();
+        let locations = location_strings(&state, references.into_iter());
+        drop(index);
+
+        let value = if locations.is_empty() {
+            "No references.".to_owned()
+        } else {
+            locations
+                .iter()
+                .map(|location| format!("- `{location}`"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        Ok(Some(Hover {
+            contents: HoverContents::Markup(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value,
+            }),
+            range: Some(range),
+        }))
+    }
+
     async fn inlay_hint(&self, params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {
         let Some(state) = self.state() else {
             return Ok(None);
@@ -682,7 +727,7 @@ impl LanguageServer for Backend {
             let mut locations = Vec::new();
             for map in [&index.tags, &index.groups] {
                 if let Some(declarations) = map.get(&r#ref.directive.label) {
-                    locations.extend(location_strings(&state, declarations));
+                    locations.extend(location_strings(&state, declarations.iter()));
                 }
             }
             push_hint(r#ref, Some(locations.join(", ")));
@@ -795,7 +840,7 @@ fn label_items(
         if !label.starts_with(partial) {
             continue;
         }
-        let locations = location_strings(state, directives);
+        let locations = location_strings(state, directives.iter());
         let documentation = if locations.is_empty() {
             None
         } else if detail == "group" {
@@ -827,9 +872,11 @@ fn label_items(
 
 // Formats the locations of the given directives as `<file>:<line>` strings relative to the project
 // root, with 1-based line numbers.
-fn location_strings(state: &State, directives: &[SpannedDirective]) -> Vec<String> {
+fn location_strings<'a>(
+    state: &State,
+    directives: impl Iterator<Item = &'a SpannedDirective>,
+) -> Vec<String> {
     directives
-        .iter()
         .filter_map(|directive| {
             let location = scan::location_of(state, directive)?;
             let path = uri_to_path(&location.uri)?;

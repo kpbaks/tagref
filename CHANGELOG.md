@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Added an LSP server, started with `tagref lsp`. It provides diagnostics for everything `tagref check` reports plus warnings for unreferenced tags and groups, go to definition and references for references, label and path completion (with definition locations in the documentation), inlay hints on references showing `<file>:<line>` of the target, rename of tag/group labels, document and workspace symbols, and code lenses showing reference counts. Changes to `tagref.yml` are picked up live, including sigil changes.
+- Added an LSP server, started with `tagref lsp`. It provides diagnostics for everything `tagref check` reports plus warnings for unreferenced tags and groups, go to definition and references for references, label and path completion (with definition locations in the documentation), inlay hints on references showing `<file>:<line>` of the target, hover on tags and groups listing their references, rename of tag/group labels, document and workspace symbols, and code lenses showing reference counts. Changes to `tagref.yml` are picked up live, including sigil changes.
 
 ## [1.14.0] - 2026-09-22
 

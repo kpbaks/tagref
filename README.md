@@ -190,6 +190,7 @@ Run `tagref lsp` to start a [Language Server Protocol](https://microsoft.github.
 - Go to definition and references for `ref` directives (and file/directory references).
 - Completion of tag/group labels inside reference directives, and of paths inside file/directory references. Label completions document where the tag or group is defined, as `<file>:<line>` (a markdown list of all locations for groups).
 - Inlay hints on references showing where the target tag or group is defined, as `<file>:<line>`.
+- Hover on a tag or group listing the references pointing to it, as a markdown list of `<file>:<line>` locations.
 - Rename of a tag or group label across all of its references.
 - Document and workspace symbols for tags and groups.
 - Code lenses on tags and groups showing how many references point to them.
