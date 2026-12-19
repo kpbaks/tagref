@@ -1,14 +1,24 @@
-use crate::directive::Directive;
-use std::collections::HashSet;
+use crate::{
+    check_error::{CheckError, ErrorKind},
+    directive::Directive,
+};
+use std::{borrow::Borrow, collections::HashSet};
 
 // This function checks that references actually point to tags or groups. It returns a vector of
-// error strings.
-pub fn check(targets: &HashSet<String>, refs: &[Directive]) -> Vec<String> {
-    let mut errors = Vec::<String>::new();
+// check errors.
+pub fn check<D: Borrow<Directive> + Clone>(
+    targets: &HashSet<String>,
+    refs: &[D],
+) -> Vec<CheckError<D>> {
+    let mut errors = Vec::<CheckError<D>>::new();
 
     for r#ref in refs {
-        if !targets.contains(&r#ref.label) {
-            errors.push(format!("No tag or group found for {ref}."));
+        if !targets.contains(&r#ref.borrow().label) {
+            errors.push(CheckError {
+                kind: ErrorKind::DanglingReference,
+                directives: vec![r#ref.clone()],
+                message: format!("No tag or group found for {}.", r#ref.borrow()),
+            });
         }
     }
 
@@ -36,7 +46,7 @@ mod tests {
     #[test]
     fn check_empty() {
         // Ensure an empty collection has no dangling references.
-        assert!(check(&HashSet::new(), &[]).is_empty());
+        assert!(check::<Directive>(&HashSet::new(), &[]).is_empty());
     }
 
     #[test]
@@ -57,6 +67,6 @@ mod tests {
 
         // Ensure the diagnostic identifies the dangling reference.
         assert_eq!(errors.len(), 1);
-        assert!(errors[0].contains(&missing.to_string()));
+        assert!(errors[0].message.contains(&missing.to_string()));
     }
 }

@@ -1,19 +1,28 @@
-use crate::directive::Directive;
-use std::{collections::HashMap, fmt::Write};
+use crate::{
+    check_error::{CheckError, ErrorKind},
+    directive::Directive,
+};
+use std::{borrow::Borrow, collections::HashMap, fmt::Write};
 
 // This function checks that all the vectors in `tags_map` have at most one element. It returns a
-// vector of error strings.
-pub fn check(tags_map: &HashMap<String, Vec<Directive>>) -> Vec<String> {
-    let mut errors = Vec::<String>::new();
+// vector of check errors.
+pub fn check<D: Borrow<Directive> + Clone>(
+    tags_map: &HashMap<String, Vec<D>>,
+) -> Vec<CheckError<D>> {
+    let mut errors = Vec::<CheckError<D>>::new();
 
     for (label, directives) in tags_map {
         if directives.len() > 1 {
-            let mut error = String::new();
-            let _ = writeln!(error, "Duplicate tags found for label `{label}`:");
+            let mut message = String::new();
+            let _ = writeln!(message, "Duplicate tags found for label `{label}`:");
             for directive in directives {
-                let _ = writeln!(error, "  {directive}");
+                let _ = writeln!(message, "  {}", directive.borrow());
             }
-            errors.push(error);
+            errors.push(CheckError {
+                kind: ErrorKind::DuplicateTag,
+                directives: directives.clone(),
+                message,
+            });
         }
     }
 
@@ -30,7 +39,7 @@ mod tests {
 
     #[test]
     fn check_empty() {
-        assert!(check(&HashMap::new()).is_empty());
+        assert!(check::<Directive>(&HashMap::new()).is_empty());
     }
 
     #[test]
@@ -111,16 +120,16 @@ mod tests {
         let errors = check(&tags_map);
         assert_eq!(errors.len(), 2);
         assert!(
-            (errors[0].contains(&format!("{}", tags_vec2[0]))
-                && errors[0].contains(&format!("{}", tags_vec2[1]))
-                && errors[1].contains(&format!("{}", tags_vec3[0]))
-                && errors[1].contains(&format!("{}", tags_vec3[1]))
-                && errors[1].contains(&format!("{}", tags_vec3[2])))
-                || (errors[0].contains(&format!("{}", tags_vec3[0]))
-                    && errors[0].contains(&format!("{}", tags_vec3[1]))
-                    && errors[0].contains(&format!("{}", tags_vec3[2]))
-                    && errors[1].contains(&format!("{}", tags_vec2[0]))
-                    && errors[1].contains(&format!("{}", tags_vec2[1]))),
+            (errors[0].message.contains(&format!("{}", tags_vec2[0]))
+                && errors[0].message.contains(&format!("{}", tags_vec2[1]))
+                && errors[1].message.contains(&format!("{}", tags_vec3[0]))
+                && errors[1].message.contains(&format!("{}", tags_vec3[1]))
+                && errors[1].message.contains(&format!("{}", tags_vec3[2])))
+                || (errors[0].message.contains(&format!("{}", tags_vec3[0]))
+                    && errors[0].message.contains(&format!("{}", tags_vec3[1]))
+                    && errors[0].message.contains(&format!("{}", tags_vec3[2]))
+                    && errors[1].message.contains(&format!("{}", tags_vec2[0]))
+                    && errors[1].message.contains(&format!("{}", tags_vec2[1]))),
         );
     }
 }

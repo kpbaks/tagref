@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// [tag:file_name]
 // The name of the config file Tagref searches for
 const CONFIG_FILE_NAME: &str = "tagref.yml";
 
@@ -21,6 +22,10 @@ const DEFAULT_FILE_SIGIL: &str = "file";
 
 // The default sigil for directory references
 const DEFAULT_DIR_SIGIL: &str = "dir";
+
+// [ref:file_name]
+// [ref:file_name]
+// [ref:Qux]
 
 // The resolved configuration used by Tagref at runtime
 #[derive(Debug)]
@@ -70,15 +75,32 @@ pub fn load(config_path: Option<&Path>) -> Result<Config, String> {
     if let Some(config_path) = find_config(&invocation_dir) {
         load_from_file(&config_path)
     } else {
-        Ok(Config {
-            project_root: invocation_dir,
-            tag_sigil: DEFAULT_TAG_SIGIL.to_owned(),
-            group_sigil: DEFAULT_GROUP_SIGIL.to_owned(),
-            ref_sigil: DEFAULT_REF_SIGIL.to_owned(),
-            file_sigil: DEFAULT_FILE_SIGIL.to_owned(),
-            dir_sigil: DEFAULT_DIR_SIGIL.to_owned(),
-            ignore_rules: Vec::new(),
-        })
+        Ok(default_config(invocation_dir))
+    }
+}
+
+// Loads the configuration for a given project root, using `tagref.yml` in that directory if it
+// exists. This is used by the LSP server, where the project root comes from the client rather
+// than the current working directory.
+pub fn load_from_root(root: &Path) -> Result<Config, String> {
+    let config_path = root.join(CONFIG_FILE_NAME);
+    if config_path.is_file() {
+        load_from_file(&config_path)
+    } else {
+        Ok(default_config(root.to_owned()))
+    }
+}
+
+// Builds a configuration with default settings rooted at the given directory.
+fn default_config(project_root: PathBuf) -> Config {
+    Config {
+        project_root,
+        tag_sigil: DEFAULT_TAG_SIGIL.to_owned(),
+        group_sigil: DEFAULT_GROUP_SIGIL.to_owned(),
+        ref_sigil: DEFAULT_REF_SIGIL.to_owned(),
+        file_sigil: DEFAULT_FILE_SIGIL.to_owned(),
+        dir_sigil: DEFAULT_DIR_SIGIL.to_owned(),
+        ignore_rules: Vec::new(),
     }
 }
 

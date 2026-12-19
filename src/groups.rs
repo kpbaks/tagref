@@ -1,19 +1,29 @@
-use crate::directive::Directive;
-use std::{collections::HashMap, fmt::Write};
+use crate::{
+    check_error::{CheckError, ErrorKind},
+    directive::Directive,
+};
+use std::{borrow::Borrow, collections::HashMap, fmt::Write};
 
-// This function checks that every group has at least two members. It returns a vector of error
-// strings.
-pub fn check(groups: &HashMap<String, Vec<Directive>>) -> Vec<String> {
-    let mut errors = Vec::<String>::new();
+// [dir:.mitos/]
+// [file:./count.rs]
+
+// This function checks that every group has at least two members. It returns a vector of check
+// errors.
+pub fn check<D: Borrow<Directive> + Clone>(groups: &HashMap<String, Vec<D>>) -> Vec<CheckError<D>> {
+    let mut errors = Vec::<CheckError<D>>::new();
 
     for (label, members) in groups {
         if members.len() < 2 {
-            let mut error = String::new();
-            let _ = writeln!(error, "Group `{label}` has only one member:");
+            let mut message = String::new();
+            let _ = writeln!(message, "Group `{label}` has only one member:");
             for member in members {
-                let _ = writeln!(error, "  {member}");
+                let _ = writeln!(message, "  {}", member.borrow());
             }
-            errors.push(error);
+            errors.push(CheckError {
+                kind: ErrorKind::SingletonGroup,
+                directives: members.clone(),
+                message,
+            });
         }
     }
 
@@ -41,7 +51,7 @@ mod tests {
     #[test]
     fn check_empty() {
         // Ensure an empty collection has no invalid groups.
-        assert!(check(&HashMap::new()).is_empty());
+        assert!(check::<Directive>(&HashMap::new()).is_empty());
     }
 
     #[test]
@@ -65,7 +75,11 @@ mod tests {
 
         // Ensure the diagnostic identifies both the group and its member.
         assert_eq!(errors.len(), 1);
-        assert!(errors[0].contains("Group `group` has only one member"));
-        assert!(errors[0].contains(&singleton.to_string()));
+        assert!(
+            errors[0]
+                .message
+                .contains("Group `group` has only one member")
+        );
+        assert!(errors[0].message.contains(&singleton.to_string()));
     }
 }

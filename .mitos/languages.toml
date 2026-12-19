@@ -1,0 +1,36 @@
+# Project-level Mitos language config for this repo.
+# Docs: https://mitos.computer/docs/guides/adding_languages
+#
+# Run the tagref LSP server (`tagref lsp`, stdio) alongside rust-analyzer for
+# Rust files. tagref works in comments of any language, so the same
+# [language-server.tagref] block can be added to other [[language]] entries.
+
+[[language]]
+name = "rust"
+# rust-analyzer stays first: navigation features route to the first listed
+# server that supports them. Diagnostics, completion, code lenses, and symbol
+# lists combine across all enabled servers, so tagref's tag/ref features show
+# up in addition to rust-analyzer's.
+language-servers = ["rust-analyzer", "tagref"]
+
+[language-server.tagref]
+# `tagref` must be on PATH (see install.sh) or use an absolute path here.
+command = "tagref"
+args = ["lsp"]
+
+# Optional: restrict tagref to the features it should own for Rust, e.g. to
+# keep rust-analyzer authoritative for navigation while tagref provides the
+# rest:
+#
+# [[language]]
+# name = "rust"
+# language-servers = [
+#   "rust-analyzer",
+#   { name = "tagref", only-features = [
+#     "diagnostics",
+#     "completion",
+#     "code-lens",
+#     "document-symbols",
+#     "workspace-symbols",
+#   ] },
+# ]

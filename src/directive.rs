@@ -2,6 +2,7 @@ use regex::{Regex, escape};
 use std::{
     fmt,
     io::BufRead,
+    ops::Range,
     path::{Path, PathBuf},
 };
 
@@ -51,6 +52,31 @@ pub struct Directives {
     pub dirs: Vec<Directive>,
 }
 
+// A directive paired with the byte range of its label within the line. The LSP server uses this
+// to compute diagnostic and navigation ranges.
+#[derive(Clone, Debug)]
+pub struct SpannedDirective {
+    pub directive: Directive,
+    pub label_span: Range<usize>,
+}
+
+// `SpannedDirective` can stand in for the `Directive` it wraps, which lets the validation
+// functions work with either type.
+impl std::borrow::Borrow<Directive> for SpannedDirective {
+    fn borrow(&self) -> &Directive {
+        &self.directive
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SpannedDirectives {
+    pub tags: Vec<SpannedDirective>,
+    pub groups: Vec<SpannedDirective>,
+    pub refs: Vec<SpannedDirective>,
+    pub files: Vec<SpannedDirective>,
+    pub dirs: Vec<SpannedDirective>,
+}
+
 // This function compiles a regular expression for matching a directive.
 pub fn compile_directive_regex(sigil: &str) -> Regex {
     Regex::new(&format!(
@@ -58,6 +84,43 @@ pub fn compile_directive_regex(sigil: &str) -> Regex {
         escape(sigil),
     ))
     .unwrap() // Safe by manual inspection
+}
+
+// This helper invokes `f` for every directive in the file, passing the directive type, the
+// trimmed label, the byte range of the label within the line, and the 1-based line number.
+fn for_each_directive<R: BufRead>(
+    tag_regex: &Regex,
+    group_regex: &Regex,
+    ref_regex: &Regex,
+    file_regex: &Regex,
+    dir_regex: &Regex,
+    reader: R,
+    mut f: impl FnMut(Type, &str, Range<usize>, usize),
+) {
+    let regexes = [
+        (tag_regex, Type::Tag),
+        (group_regex, Type::Group),
+        (ref_regex, Type::Ref),
+        (file_regex, Type::File),
+        (dir_regex, Type::Dir),
+    ];
+
+    for (line_number, line_result) in reader.lines().enumerate() {
+        if let Ok(line) = line_result {
+            for (regex, r#type) in regexes {
+                for captures in regex.captures_iter(&line) {
+                    // The `unwrap` is safe because the label capture group always participates.
+                    let label_match = captures.get(1).unwrap();
+                    f(
+                        r#type,
+                        label_match.as_str(),
+                        label_match.range(),
+                        line_number + 1,
+                    );
+                }
+            }
+        }
+    }
 }
 
 // This function returns all the directives in a file for a given type.
@@ -70,83 +133,92 @@ pub fn parse<R: BufRead>(
     path: &Path,
     reader: R,
 ) -> Directives {
-    let mut tags: Vec<Directive> = Vec::new();
-    let mut groups: Vec<Directive> = Vec::new();
-    let mut refs: Vec<Directive> = Vec::new();
-    let mut files: Vec<Directive> = Vec::new();
-    let mut dirs: Vec<Directive> = Vec::new();
+    let mut directives = Directives {
+        tags: Vec::new(),
+        groups: Vec::new(),
+        refs: Vec::new(),
+        files: Vec::new(),
+        dirs: Vec::new(),
+    };
 
-    for (line_number, line_result) in reader.lines().enumerate() {
-        if let Ok(line) = line_result {
-            // Tags
-            for captures in tag_regex.captures_iter(&line) {
-                let (_, [label]) = captures.extract();
-                tags.push(Directive {
-                    r#type: Type::Tag,
+    for_each_directive(
+        tag_regex,
+        group_regex,
+        ref_regex,
+        file_regex,
+        dir_regex,
+        reader,
+        |r#type, label, _label_span, line_number| {
+            let directive = Directive {
+                r#type,
+                label: label.to_owned(),
+                path: path.to_owned(),
+                line_number,
+            };
+            match r#type {
+                Type::Tag => directives.tags.push(directive),
+                Type::Group => directives.groups.push(directive),
+                Type::Ref => directives.refs.push(directive),
+                Type::File => directives.files.push(directive),
+                Type::Dir => directives.dirs.push(directive),
+            }
+        },
+    );
+
+    directives
+}
+
+// Like `parse`, but also records the byte range of each label within its line.
+pub fn parse_spanned<R: BufRead>(
+    tag_regex: &Regex,
+    group_regex: &Regex,
+    ref_regex: &Regex,
+    file_regex: &Regex,
+    dir_regex: &Regex,
+    path: &Path,
+    reader: R,
+) -> SpannedDirectives {
+    let mut directives = SpannedDirectives {
+        tags: Vec::new(),
+        groups: Vec::new(),
+        refs: Vec::new(),
+        files: Vec::new(),
+        dirs: Vec::new(),
+    };
+
+    for_each_directive(
+        tag_regex,
+        group_regex,
+        ref_regex,
+        file_regex,
+        dir_regex,
+        reader,
+        |r#type, label, label_span, line_number| {
+            let spanned = SpannedDirective {
+                directive: Directive {
+                    r#type,
                     label: label.to_owned(),
                     path: path.to_owned(),
-                    line_number: line_number + 1,
-                });
+                    line_number,
+                },
+                label_span,
+            };
+            match r#type {
+                Type::Tag => directives.tags.push(spanned),
+                Type::Group => directives.groups.push(spanned),
+                Type::Ref => directives.refs.push(spanned),
+                Type::File => directives.files.push(spanned),
+                Type::Dir => directives.dirs.push(spanned),
             }
+        },
+    );
 
-            // Groups
-            for captures in group_regex.captures_iter(&line) {
-                let (_, [label]) = captures.extract();
-                groups.push(Directive {
-                    r#type: Type::Group,
-                    label: label.to_owned(),
-                    path: path.to_owned(),
-                    line_number: line_number + 1,
-                });
-            }
-
-            // Refs
-            for captures in ref_regex.captures_iter(&line) {
-                let (_, [label]) = captures.extract();
-                refs.push(Directive {
-                    r#type: Type::Ref,
-                    label: label.to_owned(),
-                    path: path.to_owned(),
-                    line_number: line_number + 1,
-                });
-            }
-
-            // Files
-            for captures in file_regex.captures_iter(&line) {
-                let (_, [label]) = captures.extract();
-                files.push(Directive {
-                    r#type: Type::File,
-                    label: label.to_owned(),
-                    path: path.to_owned(),
-                    line_number: line_number + 1,
-                });
-            }
-
-            // Directories
-            for captures in dir_regex.captures_iter(&line) {
-                let (_, [label]) = captures.extract();
-                dirs.push(Directive {
-                    r#type: Type::Dir,
-                    label: label.to_owned(),
-                    path: path.to_owned(),
-                    line_number: line_number + 1,
-                });
-            }
-        }
-    }
-
-    Directives {
-        tags,
-        groups,
-        refs,
-        files,
-        dirs,
-    }
+    directives
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::directive::{Type, compile_directive_regex, parse};
+    use crate::directive::{Type, compile_directive_regex, parse, parse_spanned};
     use std::path::Path;
 
     #[test]
@@ -250,6 +322,35 @@ mod tests {
         assert!(directives.refs.is_empty());
         assert!(directives.files.is_empty());
         assert!(directives.dirs.is_empty());
+    }
+
+    #[test]
+    fn parse_spanned_basic() {
+        let path = Path::new("file.rs").to_owned();
+        // The label `foo` starts at byte offset 8 within the line. The `?` keeps Tagref from
+        // seeing a real tag in this test file.
+        let contents = "// [?tag:foo]\n".replace('?', "").into_bytes();
+
+        let tag_regex = compile_directive_regex("tag");
+        let group_regex = compile_directive_regex("group");
+        let ref_regex = compile_directive_regex("ref");
+        let file_regex = compile_directive_regex("file");
+        let dir_regex = compile_directive_regex("dir");
+
+        let directives = parse_spanned(
+            &tag_regex,
+            &group_regex,
+            &ref_regex,
+            &file_regex,
+            &dir_regex,
+            &path,
+            contents.as_ref(),
+        );
+
+        assert_eq!(directives.tags.len(), 1);
+        assert_eq!(directives.tags[0].directive.label, "foo");
+        assert_eq!(directives.tags[0].directive.line_number, 1);
+        assert_eq!(directives.tags[0].label_span, 8..11);
     }
 
     #[test]

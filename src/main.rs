@@ -1,3 +1,4 @@
+mod check_error;
 mod config;
 mod count;
 mod dir_references;
@@ -5,11 +6,13 @@ mod directive;
 mod duplicates;
 mod file_references;
 mod groups;
+mod lsp;
 mod path_util;
 mod references;
 mod target_collisions;
 mod walk;
 
+use check_error::CheckError;
 use clap::{ArgAction, Args, Parser, Subcommand as ClapSubcommand};
 use colored::Colorize;
 use directive::compile_directive_regex;
@@ -68,6 +71,9 @@ enum Subcommand {
     #[command(about = "Check all the tags and references (default)")]
     Check,
 
+    #[command(about = "Start the LSP server on standard input/output")]
+    Lsp,
+
     #[command(about = "List all the tags")]
     ListTags,
 
@@ -95,6 +101,11 @@ fn entry() -> Result<(), String> {
 
     // Parse the command-line options.
     let cli = Cli::parse();
+
+    // The LSP server has its own lifecycle and doesn't use the config/walk pipeline below.
+    if matches!(cli.command, Some(Subcommand::Lsp)) {
+        return lsp::serve();
+    }
 
     // Load the configuration.
     let config = config::load(cli.config.as_deref())?;
@@ -160,9 +171,11 @@ fn entry() -> Result<(), String> {
 
     // Decide what to do based on the subcommand.
     match cli.command.unwrap_or(Subcommand::Check) {
+        // Handled before the config/walk pipeline above.
+        Subcommand::Lsp => unreachable!("the LSP server is started before this point"),
         Subcommand::Check => {
             // Errors will be accumulated in this vector.
-            let mut errors = Vec::<String>::new();
+            let mut errors = Vec::<CheckError>::new();
 
             // Convert the `tags` map into a set and check for duplicates. The `unwrap` is safe
             // assuming no poisoning.
@@ -217,7 +230,11 @@ fn entry() -> Result<(), String> {
                     .green(),
                 );
             } else {
-                return Err(errors.join("\n\n"));
+                return Err(errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n\n"));
             }
         }
 
